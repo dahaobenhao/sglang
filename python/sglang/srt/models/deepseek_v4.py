@@ -6,6 +6,7 @@ import logging
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
+from itertools import accumulate
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -87,6 +88,10 @@ from sglang.srt.layers.attention.graph_utils import (
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.cp.interleave import (
+    InterleaveContextParallelMetadata,
+    attn_cp_interleave_gather,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
@@ -106,6 +111,7 @@ from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -154,7 +160,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -225,6 +231,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -5222,8 +5229,91 @@ class DeepseekV4ForCausalLM(
             return get_attn_backend().tail_forward_metadata.late_layer_tail
         return None
 
+    @staticmethod
+    def _cp_last_output_plan(lengths, cp_size, cp_rank):
+        last = [end - 1 for end in accumulate(lengths)]
+        per_rank_count = [0] * cp_size
+        local_rows, output_slots = [], []
+        for row in last:
+            owner = row % cp_size
+            if owner == cp_rank:
+                local_rows.append(row // cp_size)
+            output_slots.append((owner, per_rank_count[owner]))
+            per_rank_count[owner] += 1
+        m = max(per_rank_count)
+        # Slot 0 is a valid source even on a rank that owns no request ends;
+        # gathered padding is never selected.
+        local_rows.extend([0] * (m - len(local_rows)))
+        return last, local_rows, [r * m + i for r, i in output_slots]
+
+    def _postprocess_cp_last_output(self, hidden_states, forward_batch):
+        """Gather only request ends in eager, last-token-only interleave CP."""
+        meta = forward_batch.attn_cp_metadata
+        if (
+            not _is_cuda
+            or not isinstance(meta, InterleaveContextParallelMetadata)
+            or meta.gather_index is not None
+            or meta.graph_num_tokens is not None
+            or get_is_capture_mode()
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+            or get_parallel().attn_dp_size != 1
+            or get_spec().speculative_algorithm is not None
+            or self.capture_aux_hidden_states
+            or forward_batch.capture_hidden_mode != CaptureHiddenMode.NULL
+            or forward_batch.return_logprob
+            or forward_batch.is_prefill_only
+            # The runner stamps attn_tp_sequence_sharded from
+            # require_gathered_buffer(), even on this TP1 MegaMoE path.
+            or get_parallel().attn_tp_size != 1
+            or layernorm_sp_enabled()
+            or forward_batch.multi_item_delimiter_indices is not None
+            or forward_batch.token_indices_to_pool is not None
+        ):
+            return None
+
+        lengths = forward_batch.extend_seq_lens_cpu
+        if not lengths or min(lengths) <= 0 or sum(lengths) > meta.total_seq_lens:
+            return None
+
+        # No-DSpark CP returns final hidden states in the original interleaved
+        # layout, even after the model expands a bounded replay tail.
+        x, _pre_hc = hidden_states
+        parallel = get_parallel()
+        last, local_rows, order = self._cp_last_output_plan(
+            lengths, parallel.attn_cp_size, parallel.attn_cp_rank
+        )
+        local_rows = torch.tensor(local_rows, device=x.device, dtype=torch.long)
+        send = x.index_select(0, local_rows)
+        gathered = attn_cp_interleave_gather(send)
+        if parallel.attn_cp_rank == 0 and x.shape[0] > getattr(
+            self, "_cp_last_output_max_rows", 0
+        ):
+            logger.info(
+                "CP last-output compaction active: hidden %s -> send %s, %s (no pre-HC gather)",
+                tuple(x.shape),
+                tuple(send.shape),
+                send.dtype,
+            )
+            self._cp_last_output_max_rows = x.shape[0]
+        order = torch.tensor(order, device=x.device, dtype=torch.long)
+        x = gathered.index_select(0, order)
+        ids = forward_batch.input_ids
+        last = torch.tensor(last, device=ids.device, dtype=torch.long)
+        logits_meta = LogitsMetadata.from_forward_batch(forward_batch)
+        logits_meta.extend_seq_lens = logits_meta.extend_seq_lens.new_ones(
+            (len(lengths),)
+        )
+        logits_meta.extend_seq_lens_cpu = [1] * len(lengths)
+        return self.logits_processor(
+            ids.index_select(0, last), x, self.lm_head, logits_meta
+        )
+
     def postprocess_cp_output(self, hidden_states, forward_batch):
         """Gather the model's output layout before logits and DSpark KV injection."""
+        if (
+            output := self._postprocess_cp_last_output(hidden_states, forward_batch)
+        ) is not None:
+            return output
         tail = self._get_dspark_prefill_tail(forward_batch)
         full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:
