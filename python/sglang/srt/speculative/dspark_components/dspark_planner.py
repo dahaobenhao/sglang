@@ -160,9 +160,12 @@ class DSparkVerifyPlanner:
             sps_table = build_sps_cost_table(
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
             )
+            flat_cost = (
+                is_uninitialized_sps_table(sps_table)
+                and not envs.SGLANG_DSPARK_LIVE_COST_PATH.get()
+            )
             self._is_verify_all = (
-                self._ragged_verify_mode is RaggedVerifyMode.COMPACT
-                and is_uninitialized_sps_table(sps_table)
+                self._ragged_verify_mode is RaggedVerifyMode.COMPACT and flat_cost
             )
             relay_lag_steps = (
                 0
@@ -206,9 +209,7 @@ class DSparkVerifyPlanner:
                         )
                     ),
                 )
-                if isinstance(sps_table, SpsCostTable) and is_uninitialized_sps_table(
-                    sps_table
-                ):
+                if isinstance(sps_table, SpsCostTable) and flat_cost:
                     logger.warning(
                         "DSpark SPS table is uninitialized (flat): the verify "
                         "budget degenerates to verify-all (zero scheduling gain). "
@@ -448,6 +449,7 @@ class DSparkVerifyPlanner:
         budget: Optional[int],
         global_num_reqs: Optional[int] = None,
         dp_tier_num_tokens: Optional[int] = None,
+        priority_rows: Optional[torch.Tensor] = None,
     ) -> Optional[RaggedVerifyLayout]:
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None
@@ -481,6 +483,7 @@ class DSparkVerifyPlanner:
             prefix_lens=prefix_lens,
             device=device,
             confidence=confidence,
+            priority_rows=priority_rows,
             budget=self._budget_aligned_to_graph_tier(
                 req_pool_indices=req_pool_indices,
                 budget=budget,
@@ -628,6 +631,7 @@ class DSparkVerifyPlanner:
         device: torch.device,
         confidence: Optional[torch.Tensor],
         budget: Optional[int],
+        priority_rows: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         if self._budget_planner is None or confidence is None or budget is None:
             return None
@@ -635,6 +639,11 @@ class DSparkVerifyPlanner:
             confidence=confidence,
             budget=budget,
             cfg=self._schedule_cfg,
+            priority_rows=(
+                priority_rows.to(device=device, non_blocking=True)
+                if priority_rows is not None
+                else None
+            ),
         ).to(device=device, dtype=torch.int32)
         self._tp_sync.sync(SpecTpSyncSite.DSPARK_PLAN, verify_lens)
 
@@ -1054,6 +1063,8 @@ class HostConfidenceBudgetPlanner:
         self._carry_confidence: Optional[torch.Tensor] = None
         self._carry_generation: Optional[torch.Tensor] = None
         self._carry_pos = 0
+        self.capture_survival = False
+        self.last_survival = None
 
     def compute_budget(
         self,
@@ -1073,6 +1084,8 @@ class HostConfidenceBudgetPlanner:
             lagged_generation=lagged_generation,
             current_generation=current_generation,
         )
+        if self.capture_survival:
+            self.last_survival = survival
         forced_frac = self.forced_budget_frac
         if forced_frac is not None:
             full_budget = int(survival[:, : self.cfg.resolved_max_verify_len()].numel())
