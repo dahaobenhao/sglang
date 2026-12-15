@@ -3749,10 +3749,33 @@ class DeepseekV4AttnBackend(
             pos_global = forward_batch.positions[:total].to(torch.int64)
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
-            self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
+            compressor = layer.compressor
+            stream = torch.cuda.current_stream()
+            if layer.compress_ratio == 1 or compressor.use_fused_gate:
+                # Only the linear map commutes with restoring CP token order.
+                # Leave pair carry, gate softmax, index-K and all cache stores global.
+                local = (
+                    compressor.wkv(x)  # [local_rows, D] bf16
+                    if layer.compress_ratio == 1
+                    else compressor.project_fused(x)  # [local_rows, 2*D] fp32
+                )
+                packed = cp_materialize_global_token_order(
+                    local.contiguous(), forward_batch, stream
+                )[:total]
+                projected = (
+                    (packed, None)
+                    if layer.compress_ratio == 1
+                    else packed.chunk(2, dim=-1)
+                )
+                self._low_ratio_compress_torch(
+                    layer, None, req_global, pos_global, projected=projected
+                )
+            else:
+                # Backends that load separate ratio-2 weights keep their old path.
+                x_global = cp_materialize_global_token_order(
+                    x.contiguous(), forward_batch, stream
+                )[:total]
+                self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
         if run_indexer and layer.indexer is not None:
             # A rank's local rows are not the batch's, so no req_rows to pass.
             self._low_ratio_index_topk(
