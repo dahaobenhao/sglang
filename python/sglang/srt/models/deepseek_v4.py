@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -1427,6 +1428,10 @@ class MQALayer(MqaAttentionBase):
             compress_ratio=compress_ratio_override,
         )
 
+        self.cp_swa_mode = os.getenv("SGLANG_V41_CP8_SWA", "off")
+        if self.cp_swa_mode not in ("off", "verify", "on"):
+            raise ValueError("SGLANG_V41_CP8_SWA must be off, verify or on")
+
         active_rope_scaling = None
         if self.compress_ratio:
             active_rope_scaling = dict(self.rope_scaling or {})
@@ -2582,26 +2587,45 @@ class MQALayer(MqaAttentionBase):
                     kv = qkv_a[..., self.q_lora_rank :]
                 else:
                     kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )
-                tail = attn_backend.forward_metadata.late_layer_tail
-                global_positions = (
-                    tail.pos_global
-                    if tail is not None
-                    else forward_batch.positions[: kv.shape[0]]
-                )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id=self.layer_id,
-                    swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                    kv=kv,
-                    kv_weight=self.kv_norm.weight.data,
-                    eps=self.eps,
-                    freqs_cis=self.freqs_cis,
-                    positions=global_positions,
-                )
+                if (
+                    self.cp_swa_mode != "off"
+                    and _is_cuda
+                    and get_parallel().attn_cp_size == 8
+                    and isinstance(
+                        forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
+                    )
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and not is_in_breakable_cuda_graph()
+                    and not torch.cuda.is_current_stream_capturing()
+                    and torch.cuda.get_device_capability(kv.device) == (12, 0)
+                ):
+                    from sglang.srt.layers.attention.dsv4.packed_swa import gather_store
+
+                    gather_store(
+                        self, get_token_to_kv_pool(), attn_backend,
+                        forward_batch, kv, positions, verify=self.cp_swa_mode == "verify",
+                    )
+                else:
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                    tail = attn_backend.forward_metadata.late_layer_tail
+                    global_positions = (
+                        tail.pos_global
+                        if tail is not None
+                        else forward_batch.positions[: kv.shape[0]]
+                    )
+                    get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                        layer_id=self.layer_id,
+                        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+                        kv=kv,
+                        kv_weight=self.kv_norm.weight.data,
+                        eps=self.eps,
+                        freqs_cis=self.freqs_cis,
+                        positions=global_positions,
+                    )
                 kv = None
             elif in_replay_tail_graph():
                 assert not fuse_q_rope

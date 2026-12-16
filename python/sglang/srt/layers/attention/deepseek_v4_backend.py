@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import functools
 import logging
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import (
@@ -3759,6 +3760,31 @@ class DeepseekV4AttnBackend(
                     if layer.compress_ratio == 1
                     else compressor.project_fused(x)  # [local_rows, 2*D] fp32
                 )
+                shadow = None
+                if (
+                    os.getenv("SGLANG_C2_SHADOW") == "1"
+                    and layer.compress_ratio == 2
+                    and tail is None
+                    and total > 0
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and isinstance(cp_meta, InterleaveContextParallelMetadata)
+                    and cp_meta.gather_index is None
+                    and cp_meta.graph_num_tokens is None
+                    and get_parallel().attn_cp_size == 8
+                    and not is_in_breakable_cuda_graph()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    from sglang.srt.distributed.parallel_state import get_attn_cp_group
+                    from sglang.srt.layers.attention.dsv4 import c2_shadow
+
+                    group = get_attn_cp_group().device_group
+                    state = self.token_to_kv_pool.get_attention_compress_states(layer.layer_id)
+                    pad = self.forward_metadata.core_metadata.raw_out_loc[:total] == 0
+                    result = c2_shadow.candidate(
+                        local, req_global, pos_global, pad, extend_lens_cpu,
+                        state, compressor.pool_pairs, group,
+                    )
+                    shadow = (result, state.ring_size, group)
                 packed = cp_materialize_global_token_order(
                     local.contiguous(), forward_batch, stream
                 )[:total]
@@ -3768,7 +3794,7 @@ class DeepseekV4AttnBackend(
                     else packed.chunk(2, dim=-1)
                 )
                 self._low_ratio_compress_torch(
-                    layer, None, req_global, pos_global, projected=projected
+                    layer, None, req_global, pos_global, projected=projected, shadow=shadow
                 )
             else:
                 # Backends that load separate ratio-2 weights keep their old path.
@@ -4018,7 +4044,7 @@ class DeepseekV4AttnBackend(
             )
 
     def _low_ratio_compress_torch(
-        self, layer, x, req, pos, projected=None, *, fuse_index_store=False
+        self, layer, x, req, pos, projected=None, *, fuse_index_store=False, shadow=None
     ) -> None:
         core = self.forward_metadata.core_metadata
         num_tokens = pos.shape[0]
@@ -4047,6 +4073,14 @@ class DeepseekV4AttnBackend(
             torch.stack([partner_kv, kv], dim=1),
             torch.stack([partner_score, score], dim=1),
         )
+        if shadow is not None:
+            from sglang.srt.layers.attention.dsv4 import c2_shadow
+
+            result, ring, group = shadow
+            c2_shadow.verify(
+                result, pooled, kv, score, req, core.raw_out_loc[:num_tokens] == 0,
+                ring, group, layer.layer_id,
+            )
         group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
         out_loc = core.c2_out_loc[:num_tokens]
         slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
