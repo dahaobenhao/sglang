@@ -8,9 +8,16 @@ from unittest import mock
 import torch
 
 from sglang.srt.arg_groups import deepseek_v4_hook
-from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
+from sglang.srt.layers.attention.deepseek_v4_backend import (
+    DeepseekV4AttnBackend,
+    LateLayerTail,
+)
+from sglang.srt.layers.cp.base import disable_cp_strategy, get_cp_strategy
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner import eager_runner
 from sglang.srt.models import deepseek_v4, deepseek_v4_nextn
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
@@ -57,6 +64,110 @@ def make_tail(*, cp=True, graph=False):
 
 
 class TestCpBoundedReplayOutput(CustomTestCase):
+    def test_dspark_last_logits_do_not_compact_draft_kv_rows(self):
+        # Request ends belong to ranks 1, 2, 0, 0. Rank 3 sends only padding
+        # for logits, but its aux rows are still live for the draft.
+        lengths = [6, 1, 6, 4]
+        ids = torch.arange(sum(lengths))
+        ends = torch.tensor([5, 6, 12, 16])
+        x = ids.float()[:, None]
+        aux = torch.cat([x + 100, x + 200], dim=1)
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=len(lengths),
+            input_ids=ids,
+            positions=ids,
+            req_pool_indices=torch.arange(len(lengths)),
+            seq_lens=torch.tensor(lengths),
+            out_cache_loc=ids,
+            seq_lens_sum=len(ids),
+            extend_seq_lens=torch.tensor(lengths),
+            extend_seq_lens_cpu=lengths,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+
+        def shards(values, rows):
+            return torch.nn.utils.rnn.pad_sequence(
+                [values[rows[rows % 4 == r]] for r in range(4)], batch_first=True
+            )
+
+        with (
+            disable_cp_strategy(),
+            get_context().override_server_args(
+                tp_size=4,
+                attn_cp_size=4,
+                enable_prefill_cp=True,
+                cp_strategy="interleave",
+                speculative_algorithm="DSPARK",
+            ),
+            mock.patch.object(deepseek_v4, "_is_cuda", True),
+            mock.patch.object(torch.cuda, "current_stream", return_value=None),
+        ):
+            batch.attn_cp_metadata = get_cp_strategy().build_metadata(len(ids), lengths)
+            model = make_model()
+            model.logits_processor = LogitsProcessor(
+                SimpleNamespace(vocab_size=1), skip_all_gather=True
+            )
+            model.lm_head = SimpleNamespace(weight=torch.tensor([[2.0]]))
+            for bounded, keep_final in ((False, False), (True, False), (False, True)):
+                model.model.late_layer_start = 3 if bounded else None
+                model.logits_processor.keep_last_hidden_states = keep_final
+                rows = torch.tensor([4, 5, 6, 11, 12, 15, 16]) if bounded else ids
+                local_x, local_aux = shards(x, rows), shards(aux, rows)
+                payloads = {1: shards(x, ends), 2: local_aux}
+                if keep_final:
+                    # An explicit request for final-layer states needs every row.
+                    payloads.update({1: local_x, 4: local_x.expand(-1, -1, 4)})
+                for rank in range(4):
+                    # Emulate only the collective: use the real send for this
+                    # rank and reference rows for its peers. A full logits or
+                    # pre-HC gather cannot fit the compact wire shapes.
+                    def all_gather(out, send):
+                        peers = payloads[send.shape[1]]
+                        out.view_as(peers).copy_(peers)
+                        out.view_as(peers)[rank].copy_(send)
+
+                    group = SimpleNamespace(
+                        world_size=4, all_gather_into_tensor=all_gather
+                    )
+                    with (
+                        self.subTest(bounded=bounded, keep_final=keep_final, rank=rank),
+                        get_parallel().override(attn_cp_rank=rank, attn_cp_group=group),
+                    ):
+                        backend = DeepseekV4AttnBackend.__new__(DeepseekV4AttnBackend)
+                        tail = None
+                        if bounded:
+                            layout = backend._late_layer_tail_cp_layout(
+                                batch, rows, torch.tensor([2, 1, 2, 2])
+                            )
+                            tail = SimpleNamespace(
+                                **layout,
+                                global_token_indices=rows,
+                                real_rows_count=None,
+                            )
+                        backend.tail_forward_metadata = SimpleNamespace(
+                            late_layer_tail=tail
+                        )
+                        with forward_context(ForwardContext(backend)):
+                            pre = local_x[rank].expand(-1, 4)
+                            output = model.postprocess_cp_output(
+                                ((local_x[rank], pre), local_aux[rank]), batch
+                            )
+                        torch.testing.assert_close(
+                            output.next_token_logits, 2 * x[ends]
+                        )
+                        torch.testing.assert_close(output.hidden_states, aux[rows])
+                        if keep_final:
+                            torch.testing.assert_close(output.last_hidden_states, x)
+                        else:
+                            self.assertIsNone(output.last_hidden_states)
+                        if bounded:
+                            torch.testing.assert_close(
+                                output.hidden_states_token_indices, rows
+                            )
+                        else:
+                            self.assertIsNone(output.hidden_states_token_indices)
+
     def test_real_model_keeps_dspark_cp_tail_compact(self):
         # The actual model producer must satisfy the compact gather contract.
         for num_tokens in (64, 200, 16384):

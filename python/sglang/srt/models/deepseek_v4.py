@@ -5254,14 +5254,21 @@ class DeepseekV4ForCausalLM(
         return None
 
     @staticmethod
-    def _cp_last_output_plan(lengths, cp_size, cp_rank):
+    def _cp_last_output_plan(lengths, cp_size, cp_rank, local_tail_lens=None):
         last = [end - 1 for end in accumulate(lengths)]
+        # DSpark's bounded replay keeps compact local tails. Ownership is
+        # unchanged, but the local offset now counts only retained rows.
+        local_ends = (
+            list(accumulate(local_tail_lens)) if local_tail_lens is not None else None
+        )
         per_rank_count = [0] * cp_size
         local_rows, output_slots = [], []
-        for row in last:
+        for i, row in enumerate(last):
             owner = row % cp_size
             if owner == cp_rank:
-                local_rows.append(row // cp_size)
+                local_rows.append(
+                    local_ends[i] - 1 if local_ends is not None else row // cp_size
+                )
             output_slots.append((owner, per_rank_count[owner]))
             per_rank_count[owner] += 1
         m = max(per_rank_count)
@@ -5270,8 +5277,8 @@ class DeepseekV4ForCausalLM(
         local_rows.extend([0] * (m - len(local_rows)))
         return last, local_rows, [r * m + i for r, i in output_slots]
 
-    def _postprocess_cp_last_output(self, hidden_states, forward_batch):
-        """Gather only request ends in eager, last-token-only interleave CP."""
+    def _gather_cp_last_output(self, hidden_states, forward_batch, tail):
+        """Gather request-end logits rows independently of any DSpark KV rows."""
         meta = forward_batch.attn_cp_metadata
         if (
             not _is_cuda
@@ -5281,9 +5288,6 @@ class DeepseekV4ForCausalLM(
             or get_is_capture_mode()
             or forward_batch.forward_mode != ForwardMode.EXTEND
             or get_parallel().attn_dp_size != 1
-            or get_spec().speculative_algorithm is not None
-            or self.capture_aux_hidden_states
-            or forward_batch.capture_hidden_mode != CaptureHiddenMode.NULL
             or forward_batch.return_logprob
             or forward_batch.is_prefill_only
             # The runner stamps attn_tp_sequence_sharded from
@@ -5292,6 +5296,27 @@ class DeepseekV4ForCausalLM(
             or layernorm_sp_enabled()
             or forward_batch.multi_item_delimiter_indices is not None
             or forward_batch.token_indices_to_pool is not None
+            or (
+                tail is not None
+                and (tail.local_lens_cpu is None or tail.real_rows_count is not None)
+            )
+        ):
+            return None
+
+        spec = get_spec().speculative_algorithm
+        if self.capture_aux_hidden_states:
+            # DSpark FULL capture reads packed intermediate layers, not the
+            # final layer. A user capture that also returns the final layer
+            # (last_hidden_states) still needs the ordinary gather.
+            if (
+                spec != "DSPARK"
+                or forward_batch.capture_hidden_mode != CaptureHiddenMode.FULL
+                or self.logits_processor.keep_last_hidden_states
+            ):
+                return None
+        elif (
+            spec is not None
+            or forward_batch.capture_hidden_mode != CaptureHiddenMode.NULL
         ):
             return None
 
@@ -5299,12 +5324,13 @@ class DeepseekV4ForCausalLM(
         if not lengths or min(lengths) <= 0 or sum(lengths) > meta.total_seq_lens:
             return None
 
-        # No-DSpark CP returns final hidden states in the original interleaved
-        # layout, even after the model expands a bounded replay tail.
         x, _pre_hc = hidden_states
         parallel = get_parallel()
         last, local_rows, order = self._cp_last_output_plan(
-            lengths, parallel.attn_cp_size, parallel.attn_cp_rank
+            lengths,
+            parallel.attn_cp_size,
+            parallel.attn_cp_rank,
+            tail.local_lens_cpu if tail is not None else None,
         )
         local_rows = torch.tensor(local_rows, device=x.device, dtype=torch.long)
         send = x.index_select(0, local_rows)
@@ -5320,46 +5346,54 @@ class DeepseekV4ForCausalLM(
             )
             self._cp_last_output_max_rows = x.shape[0]
         order = torch.tensor(order, device=x.device, dtype=torch.long)
-        x = gathered.index_select(0, order)
-        ids = forward_batch.input_ids
-        last = torch.tensor(last, device=ids.device, dtype=torch.long)
-        logits_meta = LogitsMetadata.from_forward_batch(forward_batch)
-        logits_meta.extend_seq_lens = logits_meta.extend_seq_lens.new_ones(
-            (len(lengths),)
-        )
-        logits_meta.extend_seq_lens_cpu = [1] * len(lengths)
-        return self.logits_processor(
-            ids.index_select(0, last), x, self.lm_head, logits_meta
-        )
+        return last, gathered.index_select(0, order)
 
     def postprocess_cp_output(self, hidden_states, forward_batch):
         """Gather the model's output layout before logits and DSpark KV injection."""
-        if (
-            output := self._postprocess_cp_last_output(hidden_states, forward_batch)
-        ) is not None:
-            return output
         tail = self._get_dspark_prefill_tail(forward_batch)
+        if tail is not None and (
+            tail.cp_metadata is None or tail.global_token_indices is None
+        ):
+            raise RuntimeError("CP bounded replay output is missing its tail layout")
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden_states, aux_hidden_states = hidden_states
+        compact = self._gather_cp_last_output(hidden_states, forward_batch, tail)
+
         full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:
-            if tail.cp_metadata is None or tail.global_token_indices is None:
-                raise RuntimeError(
-                    "CP bounded replay output is missing its tail layout"
-                )
             forward_batch.attn_cp_metadata = tail.cp_metadata
         try:
-            aux_hidden_states = None
-            if self.capture_aux_hidden_states:
-                hidden_states, aux_hidden_states = hidden_states
             stream = torch.cuda.current_stream()
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream
-            )
+            if compact is None:
+                hidden_states = cp_gather_after_forward(
+                    hidden_states, forward_batch, stream
+                )
             if aux_hidden_states is not None:
                 aux_hidden_states = cp_gather_after_forward(
                     aux_hidden_states, forward_batch, stream
                 )
         finally:
             forward_batch.attn_cp_metadata = full_cp_metadata
+        if compact is not None:
+            last, hidden_states = compact
+            ids = forward_batch.input_ids
+            last = torch.tensor(last, device=ids.device, dtype=torch.long)
+            logits_meta = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_meta.extend_seq_lens = logits_meta.extend_seq_lens.new_ones(
+                last.shape
+            )
+            logits_meta.extend_seq_lens_cpu = [1] * last.numel()
+            # The LM head sees one row per request. Keep the independently
+            # gathered FULL aux payload in its own layout for draft KV injection.
+            logits_meta.capture_hidden_mode = CaptureHiddenMode.NULL
+            output = self.logits_processor(
+                ids.index_select(0, last), hidden_states, self.lm_head, logits_meta
+            )
+            output.hidden_states = aux_hidden_states
+            if tail is not None:
+                output.hidden_states_token_indices = tail.global_token_indices
+            return output
         if self.capture_aux_hidden_states:
             hidden_states = hidden_states, aux_hidden_states
         return self._postprocess_output(
