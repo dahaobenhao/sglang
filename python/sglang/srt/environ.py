@@ -1414,6 +1414,7 @@ class Envs:
     SGLANG_HUMMING_INPUT_QUANT_CONFIG = EnvJSON(None)
     SGLANG_HUMMING_USE_F16_ACCUM = EnvBool(False)
     SGLANG_HUMMING_MOE_GEMM_TYPE = EnvStr("")
+    SGLANG_HUMMING_MOE_BATCH_INVARIANT = EnvBool(False)
 
     # ===================================================================
     # FlashInfer, FlashMLA, and TRT-LLM
@@ -1518,6 +1519,7 @@ class Envs:
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
     # SM120 (RTX 6000D) DeepSeek-V4.1 decode optimizations (all opt-in).
+    SGLANG_SM120_PIN_MXFP8_CUTLASS = EnvBool(False)
     # Persistent PCIe FP8 two-shot all_gather / reduce_scatter via b12x.
     SGLANG_OPT_SM120_B12X_TWOSHOT = EnvBool(False)
     SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS = EnvInt(128)
@@ -2181,6 +2183,8 @@ class Envs:
     # DeepSeek-V4 default when a request carries no reasoning_effort: a
     # deepseek-recipe tier name; unset -> deepseek-recipe's default.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")
+    # Opt-in eager CP8 transport for completed V4.1 ratio-2 groups.
+    SGLANG_DSV41_PAIR_CP = EnvBool(False)
     # DeepSeek-V4.1 default when a request carries no reasoning_effort: one of
     # a deepseek-recipe tier name or an integer budget in [1, 100]; unset ->
     # deepseek-recipe's default.

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Tuple, Union
 
@@ -258,7 +259,27 @@ class EagerRunner(BaseRunner):
 
         cp_active = is_cp_active(forward_batch)
         if cp_active:
-            prepare_cp_forward(forward_batch)
+            # Pair layouts are eager only. Captured graphs keep their original
+            # fixed interleave geometry; replay/verify rows may have dummy slots.
+            pair_cp = (
+                envs.SGLANG_DSV41_PAIR_CP.get()
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and torch.version.cuda is not None
+                and forward_batch.input_ids.is_cuda
+                and torch.cuda.get_device_capability()[0] >= 9
+                and getattr(model_runner.model_config.hf_config, "model_type", None)
+                == "deepseek_v41"
+                and forward_batch.extend_prefix_lens_cpu is not None
+                and forward_batch.extend_seq_lens_cpu is not None
+                and sum(forward_batch.extend_seq_lens_cpu)
+                == forward_batch.extend_num_tokens
+                and not forward_batch.encoder_swa_replay
+                and forward_batch.encoder_swa_compress_rows is None
+                and get_parallel().attn_cp_size == 8
+                and os.getenv("SGLANG_C2_SHADOW") != "1"
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            prepare_cp_forward(forward_batch, pair_cp=pair_cp)
 
         # Target verify can arrive with ``forward_metadata_ready`` set by an
         # upstream/speculative planning step.  That mark does not initialize

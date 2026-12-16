@@ -267,7 +267,7 @@ def is_mla_cp_active(forward_batch) -> bool:
     return is_mla_cp_enabled() and is_cp_active(forward_batch)
 
 
-def prepare_cp_forward(forward_batch) -> None:
+def prepare_cp_forward(forward_batch, *, pair_cp=False) -> None:
     """Build CP metadata for an active context-parallel prefill batch."""
     assert is_cp_active(forward_batch)
     strategy = get_cp_strategy()
@@ -286,7 +286,28 @@ def prepare_cp_forward(forward_batch) -> None:
             seqs_len=seq_lens_cpu,
             extend_seqs_len=extend_lens_cpu,
         )
-        pad_logical_token_to_physical(forward_batch.attn_cp_metadata)
+        meta = forward_batch.attn_cp_metadata
+        pad_logical_token_to_physical(meta)
+        if (
+            pair_cp
+            and strategy.cp_size == 8
+            and isinstance(meta, InterleaveContextParallelMetadata)
+        ):
+            from sglang.srt.layers.cp.pair import build_pair_plan
+            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                resolve_compress_state_ring_size,
+            )
+
+            plan = build_pair_plan(
+                forward_batch.extend_prefix_lens_cpu,
+                extend_lens_cpu,
+                strategy.cp_rank,
+                strategy.cp_size,
+                meta.max_rank_len[0],
+                resolve_compress_state_ring_size(2),
+                forward_batch.input_ids.device,
+            )
+            meta.pair_plan = plan
 
     # Under CP-TP group sharing the model owns the CP row layout and gathers
     # full rows for its MLPs, so their buffers keep the full-batch length.

@@ -102,6 +102,56 @@ class TestV41IndexerArchGates(CustomTestCase):
         _clear_gate_caches()
         return stack
 
+    def test_deterministic_ragged_indices_before_slot_lookup(self):
+        from sglang.kernels.ops.attention import dsv4
+        from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+
+        # Emulate the same selected set in two different arrival orders.
+        rows = torch.tensor(
+            [[8, 5, 7, -1], [7, 8, 5, -1], [-1, -1, -1, -1]], dtype=torch.int32
+        )
+        expected = torch.tensor(
+            [[5, 7, 8, -1], [5, 7, 8, -1], [-1, -1, -1, -1]], dtype=torch.int32
+        )
+        lens = torch.tensor([9, 9, 0], dtype=torch.int32)
+        for mode in (1, 2):
+            buf = torch.full((3, 6), 123, dtype=torch.int32)
+            out = buf[:, 1:-1]
+            with (
+                mock.patch.object(envs.SGLANG_TOPK_V2_MODE, "get", return_value=mode),
+                mock.patch.object(
+                    dsv4,
+                    "topk_transform_ragged_v2",
+                    side_effect=lambda *a, **kw: kw["out_indices"].copy_(rows),
+                ),
+            ):
+                scoring.topk_ragged(
+                    torch.zeros(3, 9), lens, out=out, offsets=torch.zeros_like(lens)
+                )
+            self.assertTrue(torch.equal(out, expected if mode == 2 else rows))
+            self.assertTrue((buf[:, (0, -1)] == 123).all())
+
+    def test_deterministic_decode_orders_paged_positions(self):
+        full = indexer.FullTopKIndexer(
+            token_to_kv_pool=None,
+            req_to_token=None,
+            use_deep_gemm_prefill=True,
+            use_deep_gemm_decode=True,
+        )
+        rows = torch.tensor([[1026, 578, 666, -1]], dtype=torch.int32)
+        expected = torch.tensor([[578, 666, 1026, -1]], dtype=torch.int32)
+        for mode in (1, 2):
+            inputs = SimpleNamespace(out_page_indices=rows.clone())
+            with (
+                mock.patch.object(envs.SGLANG_TOPK_V2_MODE, "get", return_value=mode),
+                mock.patch.object(full, "_deep_gemm_decode") as decode,
+            ):
+                full.topk_decode(inputs)
+                decode.assert_called_once_with(inputs)
+            self.assertTrue(
+                torch.equal(inputs.out_page_indices, expected if mode == 2 else rows)
+            )
+
     def test_is_sm100_stays_strict(self):
         for capability, expected in (
             ((10, 0), True),

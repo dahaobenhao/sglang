@@ -50,6 +50,28 @@ def make_runner(module):
     return runner
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_batch_invariant_moe_planning(runner_module, monkeypatch, enabled):
+    runner = make_runner(runner_module)
+    runner.humming_gemm_configs = {}
+    plan = Mock(return_value=[])
+    monkeypatch.setattr(runner_module.HummingMethod, "get_default_tuning_configs", plan)
+    monkeypatch.setenv("SGLANG_HUMMING_MOE_BATCH_INVARIANT", str(int(enabled)))
+    mode = runner_module.HummingGemmType.INDEXED
+    cfg = runner.get_humming_gemm_configs(mode)
+    assert [c.kwargs["sublayer_name"] for c in plan.call_args_list] == ["w13", "w2"]
+    for parameters in (
+        json.loads(cfg["compute_config_str"]),
+        *(c.kwargs for c in plan.call_args_list),
+    ):
+        if enabled:
+            assert parameters["use_batch_invariant"] is True
+        else:
+            assert "use_batch_invariant" not in parameters
+    assert runner.get_humming_gemm_configs(mode) is cfg
+    assert plan.call_count == 2
+
+
 @pytest.mark.parametrize("down_block_m", [40, 16])
 def test_indexed_alignment_matches_each_gemm(runner_module, monkeypatch, down_block_m):
     runner = make_runner(runner_module)

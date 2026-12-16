@@ -112,6 +112,7 @@ from sglang.srt.layers.attention.verify_mask import (
 )
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
+    attn_cp_interleave_gather,
     interleave_rows_per_request,
 )
 from sglang.srt.layers.cp.utils import (
@@ -3741,10 +3742,14 @@ class DeepseekV4AttnBackend(
             extend_lens_cpu = _as_int_list(forward_batch.extend_seq_lens_cpu)
             # BCG gathers the capture bucket; compressed state belongs to live rows.
             total = sum(extend_lens_cpu)
-            q_lens_cpu = interleave_rows_per_request(
-                extend_lens_cpu,
-                get_parallel().attn_cp_rank,
-                get_parallel().attn_cp_size,
+            q_lens_cpu = (
+                cp_meta.pair_plan.q_lens
+                if cp_meta.pair_plan is not None
+                else interleave_rows_per_request(
+                    extend_lens_cpu,
+                    get_parallel().attn_cp_rank,
+                    get_parallel().attn_cp_size,
+                )
             )
             req_global = token_req_indices(forward_batch, num_tokens=total)
             pos_global = forward_batch.positions[:total].to(torch.int64)
@@ -3753,49 +3758,115 @@ class DeepseekV4AttnBackend(
             compressor = layer.compressor
             stream = torch.cuda.current_stream()
             if layer.compress_ratio == 1 or compressor.use_fused_gate:
-                # Only the linear map commutes with restoring CP token order.
-                # Leave pair carry, gate softmax, index-K and all cache stores global.
+                # Keep the same rank-local GEMM shape and precision in both layouts.
                 local = (
                     compressor.wkv(x)  # [local_rows, D] bf16
                     if layer.compress_ratio == 1
                     else compressor.project_fused(x)  # [local_rows, 2*D] fp32
                 )
-                shadow = None
+                plan = cp_meta.pair_plan
+                stored_c1 = False
                 if (
-                    os.getenv("SGLANG_C2_SHADOW") == "1"
-                    and layer.compress_ratio == 2
+                    layer.compress_ratio == 1
+                    and (mode := os.getenv("SGLANG_V41_CP_PACKED_C1", "off")) in ("verify", "on")
                     and tail is None
-                    and total > 0
                     and forward_batch.forward_mode == ForwardMode.EXTEND
                     and isinstance(cp_meta, InterleaveContextParallelMetadata)
                     and cp_meta.gather_index is None
                     and cp_meta.graph_num_tokens is None
                     and get_parallel().attn_cp_size == 8
+                    and local.is_cuda
+                    and torch.version.cuda is not None
+                    and torch.cuda.get_device_capability(local.device) == (12, 0)
                     and not is_in_breakable_cuda_graph()
                     and not torch.cuda.is_current_stream_capturing()
                 ):
-                    from sglang.srt.distributed.parallel_state import get_attn_cp_group
-                    from sglang.srt.layers.attention.dsv4 import c2_shadow
+                    from sglang.srt.layers.attention.dsv4 import packed_c1
 
-                    group = get_attn_cp_group().device_group
-                    state = self.token_to_kv_pool.get_attention_compress_states(layer.layer_id)
-                    pad = self.forward_metadata.core_metadata.raw_out_loc[:total] == 0
-                    result = c2_shadow.candidate(
-                        local, req_global, pos_global, pad, extend_lens_cpu,
-                        state, compressor.pool_pairs, group,
+                    stored_c1 = packed_c1.gather_store(
+                        self, layer, local, pos_global, forward_batch,
+                        get_parallel().attn_cp_rank, mode,
                     )
-                    shadow = (result, state.ring_size, group)
-                packed = cp_materialize_global_token_order(
-                    local.contiguous(), forward_batch, stream
-                )[:total]
-                projected = (
-                    (packed, None)
-                    if layer.compress_ratio == 1
-                    else packed.chunk(2, dim=-1)
-                )
-                self._low_ratio_compress_torch(
-                    layer, None, req_global, pos_global, projected=projected, shadow=shadow
-                )
+                if plan is not None and layer.compress_ratio == 2 and tail is None:
+                    from sglang.srt.layers.cp.pair import (
+                        gather_pair_latents,
+                        log_pair_transport,
+                    )
+
+                    state = self.token_to_kv_pool.get_attention_compress_states(
+                        layer.layer_id
+                    )
+                    latent = gather_pair_latents(
+                        plan,
+                        compressor,
+                        local,
+                        req_global,
+                        pos_global,
+                        state,
+                        attn_cp_interleave_gather,
+                    )
+                    if get_parallel().attn_cp_rank == 0:
+                        log_pair_transport(layer.layer_id, total, plan.packet_rows)
+                    odd = plan.odd_global
+                    if odd.numel():
+                        slots = self.forward_metadata.core_metadata.c2_out_loc[odd]
+                        self._low_ratio_store_latent(
+                            layer, latent, slots, pos_global[odd] - 1
+                        )
+                elif not stored_c1:
+                    shadow = None
+                    if (
+                        os.getenv("SGLANG_C2_SHADOW") == "1"
+                        and layer.compress_ratio == 2
+                        and tail is None
+                        and total > 0
+                        and forward_batch.forward_mode == ForwardMode.EXTEND
+                        and isinstance(cp_meta, InterleaveContextParallelMetadata)
+                        and cp_meta.gather_index is None
+                        and cp_meta.graph_num_tokens is None
+                        and get_parallel().attn_cp_size == 8
+                        and not is_in_breakable_cuda_graph()
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        from sglang.srt.distributed.parallel_state import (
+                            get_attn_cp_group,
+                        )
+                        from sglang.srt.layers.attention.dsv4 import c2_shadow
+
+                        group = get_attn_cp_group().device_group
+                        state = self.token_to_kv_pool.get_attention_compress_states(
+                            layer.layer_id
+                        )
+                        pad = (
+                            self.forward_metadata.core_metadata.raw_out_loc[:total] == 0
+                        )
+                        result = c2_shadow.candidate(
+                            local,
+                            req_global,
+                            pos_global,
+                            pad,
+                            extend_lens_cpu,
+                            state,
+                            compressor.pool_pairs,
+                            group,
+                        )
+                        shadow = (result, state.ring_size, group)
+                    packed = cp_materialize_global_token_order(
+                        local.contiguous(), forward_batch, stream
+                    )[:total]
+                    projected = (
+                        (packed, None)
+                        if layer.compress_ratio == 1
+                        else packed.chunk(2, dim=-1)
+                    )
+                    self._low_ratio_compress_torch(
+                        layer,
+                        None,
+                        req_global,
+                        pos_global,
+                        projected=projected,
+                        shadow=shadow,
+                    )
             else:
                 # Backends that load separate ratio-2 weights keep their old path.
                 x_global = cp_materialize_global_token_order(
@@ -4131,9 +4202,21 @@ class DeepseekV4AttnBackend(
         group_pos,
         *,
         fuse_index_store=False,
+        store_pool=None,
     ) -> None:
-        pool = self.token_to_kv_pool
-        latent = layer.compressor.finish(pooled)
+        self._low_ratio_store_latent(
+            layer,
+            layer.compressor.finish(pooled),
+            slots,
+            group_pos,
+            fuse_index_store=fuse_index_store,
+            store_pool=store_pool,
+        )
+
+    def _low_ratio_store_latent(
+        self, layer, latent, slots, group_pos, *, fuse_index_store=False, store_pool=None
+    ) -> None:
+        pool = self.token_to_kv_pool if store_pool is None else store_pool
         freqs = layer.freqs_cis[group_pos]
         # Index keys come from the pre-RoPE latent, so publish them first. Stored
         # as fp4 (per-32 ue8m0, no hadamard), matching the reference indexer.

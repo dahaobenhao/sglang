@@ -15,9 +15,11 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_from_metadata
 
 from .scoring import (
+    _order_selected_indices,
     decode_scores,
     dense_prefill_topk,
     get_deep_gemm_decode_data,
@@ -73,6 +75,8 @@ class FullTopKIndexer:
     def topk_decode(self, inputs: DecodeInputs) -> None:
         if self.use_deep_gemm_decode:
             self._deep_gemm_decode(inputs)
+            if envs.SGLANG_TOPK_V2_MODE.get() == 2:
+                _order_selected_indices(inputs.out_page_indices)
         else:
             self._torch_decode(inputs)
 

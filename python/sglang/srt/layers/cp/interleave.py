@@ -44,6 +44,7 @@ from sglang.srt.layers.cp.base import (
     get_cp_strategy,
 )
 from sglang.srt.layers.cp.padding import pad_local_rows
+from sglang.srt.layers.cp.pair import PairPlan
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     is_allocation_symmetric,
@@ -83,6 +84,7 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # Only sequence-dependent graph segments use this capacity. Eager cache
     # operations and gathers must continue using total_seq_lens (live tokens).
     graph_num_tokens: Optional[int] = None
+    pair_plan: Optional[PairPlan] = None
 
 
 def is_interleave_extend(forward_batch):

@@ -204,17 +204,27 @@ class HummingRunnerCore(MoeRunnerCore):
             "use_f16_accum": envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
             "gemm_type": humming_gemm_type.value,
         }
+        # Opt-in for strict numerical comparisons across token layouts.
+        # Humming's invariant planner uses direct stores and one warp-K tile.
+        # Pass the same policy to both the planner and the kernel launcher.
+        invariant = {}
+        if envs.SGLANG_HUMMING_MOE_BATCH_INVARIANT.get():
+            invariant["use_batch_invariant"] = True
+            compute_config.update(invariant)
+            logger.info_once("Humming MoE batch-invariant GEMMs enabled")
         w13_tuning_config = HummingMethod.get_default_tuning_configs(
             layer=self.layer,
-            use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
+            use_f16_accum=compute_config["use_f16_accum"],
             gemm_type=humming_gemm_type,
             sublayer_name="w13",
+            **invariant,
         )
         w2_tuning_config = HummingMethod.get_default_tuning_configs(
             layer=self.layer,
-            use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
+            use_f16_accum=compute_config["use_f16_accum"],
             gemm_type=humming_gemm_type,
             sublayer_name="w2",
+            **invariant,
         )
         self.humming_gemm_configs[humming_gemm_type.value] = {
             "compute_config": compute_config,

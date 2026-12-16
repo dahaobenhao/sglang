@@ -1053,6 +1053,9 @@ def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
     if (
         backend.is_flashinfer_cutlass()
+        # SM120 can substitute b12x even for an explicit CUTLASS request.
+        # Keep the requested kernel for bitwise replay of the block-FP8 path.
+        and not envs.SGLANG_SM120_PIN_MXFP8_CUTLASS.get()
         and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
     ):
         return _b12x_or_cutlass_mxfp8_linear

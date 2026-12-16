@@ -316,6 +316,15 @@ def score_tiles(
     )
 
 
+def _order_selected_indices(out: torch.Tensor) -> None:
+    # Mode 2 fixes the set (including score ties), not the arrival order.
+    # Attention must consume the same row order for bitwise reproducibility.
+    # Use the sign bit to sort int32 positions as unsigned, with -1 last.
+    sign = torch.iinfo(out.dtype).min
+    keys = out.bitwise_xor(sign)
+    out.copy_(keys.sort(dim=-1).values.bitwise_xor_(sign))
+
+
 def topk_ragged(
     logits: torch.Tensor,
     lens: torch.Tensor,
@@ -340,6 +349,8 @@ def topk_ragged(
     from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
 
     topk_transform_ragged_v2(logits, lens, out_offsets=offsets, out_indices=out)
+    if envs.SGLANG_TOPK_V2_MODE.get() == 2:
+        _order_selected_indices(out)
 
 
 def select_prefill_block_ids(
