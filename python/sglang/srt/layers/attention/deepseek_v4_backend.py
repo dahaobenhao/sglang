@@ -3758,39 +3758,47 @@ class DeepseekV4AttnBackend(
             compressor = layer.compressor
             stream = torch.cuda.current_stream()
             optim = cp_optimization()
-            if optim.local_projection and (
-                layer.compress_ratio == 1 or compressor.use_fused_gate
-            ):
-                # Keep the same rank-local GEMM shape and precision in both layouts.
+            plan = cp_meta.pair_plan
+            can_project = layer.compress_ratio == 1 or compressor.use_fused_gate
+            use_pair = (
+                plan is not None
+                and layer.compress_ratio == 2
+                and compressor.use_fused_gate
+                and tail is None
+            )
+            use_cc1 = (
+                layer.compress_ratio == 1
+                and optim.cc1 in ("verify", "on")
+                and tail is None
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and isinstance(cp_meta, InterleaveContextParallelMetadata)
+                and cp_meta.gather_index is None
+                and cp_meta.graph_num_tokens is None
+                and get_parallel().attn_cp_size == 8
+                and x.is_cuda
+                and torch.version.cuda is not None
+                and torch.cuda.get_device_capability(x.device) == (12, 0)
+                and not is_in_breakable_cuda_graph()
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            # CC1 and CC2 consume local projections even when ordinary CP
+            # gathers use the baseline path. Never publish the same rows twice.
+            stored_c1 = False
+            project_before_gather = optim.local_projection and can_project
+            if project_before_gather or use_cc1 or use_pair:
                 local = (
                     compressor.wkv(x)  # [local_rows, D] bf16
                     if layer.compress_ratio == 1
                     else compressor.project_fused(x)  # [local_rows, 2*D] fp32
                 )
-                plan = cp_meta.pair_plan
-                stored_c1 = False
-                if (
-                    layer.compress_ratio == 1
-                    and (mode := optim.cc1) in ("verify", "on")
-                    and tail is None
-                    and forward_batch.forward_mode == ForwardMode.EXTEND
-                    and isinstance(cp_meta, InterleaveContextParallelMetadata)
-                    and cp_meta.gather_index is None
-                    and cp_meta.graph_num_tokens is None
-                    and get_parallel().attn_cp_size == 8
-                    and local.is_cuda
-                    and torch.version.cuda is not None
-                    and torch.cuda.get_device_capability(local.device) == (12, 0)
-                    and not is_in_breakable_cuda_graph()
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
+                if use_cc1:
                     from sglang.srt.layers.attention.dsv4 import packed_c1
 
                     stored_c1 = packed_c1.gather_store(
                         self, layer, local, pos_global, forward_batch,
-                        get_parallel().attn_cp_rank, mode,
+                        get_parallel().attn_cp_rank, optim.cc1,
                     )
-                if plan is not None and layer.compress_ratio == 2 and tail is None:
+                if use_pair:
                     from sglang.srt.layers.cp.pair import (
                         gather_pair_latents,
                         log_pair_transport,
@@ -3816,7 +3824,8 @@ class DeepseekV4AttnBackend(
                         self._low_ratio_store_latent(
                             layer, latent, slots, pos_global[odd] - 1
                         )
-                elif not stored_c1:
+            if not stored_c1 and not use_pair:
+                if project_before_gather:
                     shadow = None
                     if (
                         os.getenv("SGLANG_C2_SHADOW") == "1"
@@ -3870,12 +3879,12 @@ class DeepseekV4AttnBackend(
                         projected=projected,
                         shadow=shadow,
                     )
-            else:
-                # Baseline and separate ratio-2 weights gather before projection.
-                x_global = cp_materialize_global_token_order(
-                    x.contiguous(), forward_batch, stream
-                )[:total]
-                self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
+                else:
+                    # Baseline and separate ratio-2 weights gather before projection.
+                    x_global = cp_materialize_global_token_order(
+                        x.contiguous(), forward_batch, stream
+                    )[:total]
+                    self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
         if run_indexer and layer.indexer is not None:
             # A rank's local rows are not the batch's, so no req_rows to pass.
             self._low_ratio_index_topk(

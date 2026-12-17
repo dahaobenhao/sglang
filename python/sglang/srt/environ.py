@@ -2183,8 +2183,7 @@ class Envs:
     # DeepSeek-V4 default when a request carries no reasoning_effort: a
     # deepseek-recipe tier name; unset -> deepseek-recipe's default.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")
-    # CP Optimization controls local projection, last-token gather and all
-    # three transports. Unset preserves the fork's historical behaviour.
+    # CP projection and last-token gather are independent of the transport mode.
     SGLANG_ENABLE_CP_OPTIMIZATION = EnvStr(None)
     # V4.1 CP8 Prefill. Unset preserves independent controls for ablations.
     SGLANG_ENABLE_LOSSLESS_LOW_PRECISION = EnvStr(None)
@@ -2805,18 +2804,13 @@ class CPOptimization(NamedTuple):
 
 
 def cp_optimization() -> CPOptimization:
-    """Resolve the V4.1 Prefill bundle. CP partitioning itself stays active."""
+    """Resolve the independent V4.1 Prefill compute and transport switches."""
     mode = envs.SGLANG_ENABLE_CP_OPTIMIZATION.get()
-    if mode is None:
-        return CPOptimization(True, True, *lossless_low_precision())
-    if mode == "0":
-        return CPOptimization(False, False, "off", False, "off")
-    if mode not in ("1", "verify"):
-        raise ValueError("SGLANG_ENABLE_CP_OPTIMIZATION must be 0, 1 or verify")
-    if os.getenv("SGLANG_C2_SHADOW") == "1":
-        raise ValueError("CP Optimization and SGLANG_C2_SHADOW are mutually exclusive")
-    packing = "verify" if mode == "verify" else "on"
-    return CPOptimization(True, True, packing, True, packing)
+    if mode not in (None, "0", "1"):
+        raise ValueError("SGLANG_ENABLE_CP_OPTIMIZATION must be 0 or 1")
+    # The original fork enabled projection and last-token gather by default.
+    enabled = mode != "0"
+    return CPOptimization(enabled, enabled, *lossless_low_precision())
 
 
 class LosslessLowPrecision(NamedTuple):

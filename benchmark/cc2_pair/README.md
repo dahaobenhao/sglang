@@ -2,15 +2,14 @@
 
 基线为 `xutizhou/sglang` 的 `deepseek-base-optimization`，提交 `f15a9c49e51a73b5494b7fbd6304bde824db1d08`。实现参考 `8457f1b` 交接补丁，保留本分支已有的本地投影、SWA 和末 token 收集。
 
-## CP Optimization
+## CP Optimization 与无损低精度通信
 
-在 Prefill 启动前设置 `SGLANG_ENABLE_CP_OPTIMIZATION`。这个开关同时控制 Compressor 本地投影、末 token 收集、CC1、配对 CC2 和 SWA。CP8 分片和 Decode 配置保持不变。
+启动 Prefill 前分别设置两个开关。CP8 分片和 Decode 配置不变。
 
-- `0` 关闭整套优化，先收集输入再投影，末层收集完整输出。
-- `1` 开启整套优化，保留每条路径的适用条件和回退逻辑。
-- `verify` 开启整套优化，同时校验 CC1、SWA 的缓存字节。
+- `SGLANG_ENABLE_CP_OPTIMIZATION` 取 `0` 或 `1`，控制普通 Compressor 本地投影和末 token 收集。不设置时沿用原分支默认开启的行为。
+- `SGLANG_ENABLE_LOSSLESS_LOW_PRECISION` 取 `0` 或 `1`，同时控制 CC1、配对 CC2 和 SWA。`verify` 额外检查 CC1、SWA 缓存字节。未设置时沿用三个独立环境变量。
 
-显式设置总开关会覆盖旧的通信开关。不设置时保留旧版行为，便于单项调试。开启整套优化时不可同时开启 C2 shadow。
+仅开启通信时，CC1 和配对 CC2 仍需在本卡生成待传输的投影。未命中通信路径时，先收集完整输入再投影。末层收集完整输出。配对 CC2 与 C2 shadow 互斥。
 
 ## CC2 适用条件
 
@@ -49,4 +48,4 @@ bash benchmark/cc2_pair/run.sh all
 
 ## 整模型验证
 
-`verify` 在同一份源码上先执行两次 `0`，再与 `1` 的结果逐字节比较。32K 用例还会执行 `verify` 模式。旧版只开关通信的验证结果不能证明整套 CP Optimization 一致。AgentX 单独评估 P/D 性能。
+`verify` 固定 CP Optimization 的设置，在同一份源码上先执行两次通信关闭的基线，再与 `1` 的结果逐字节比较。32K 用例还会执行 `verify` 模式。旧版只开关通信的验证结果不能证明整套 CP Optimization 一致。AgentX 单独评估 P/D 性能。

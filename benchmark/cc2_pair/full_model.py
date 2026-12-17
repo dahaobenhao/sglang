@@ -185,7 +185,7 @@ def worker(rank, args, ports):
 
     def one(stages, use_pair, *, verify=False):
         mode = ("verify" if verify else "1") if use_pair else "0"
-        envs.SGLANG_ENABLE_CP_OPTIMIZATION.set(mode)
+        envs.SGLANG_ENABLE_LOSSLESS_LOW_PRECISION.set(mode)
         # SWA caches its mode at model construction. This test reuses the model.
         swa_mode = cp_optimization().swa
         for attn in swa_layers:
