@@ -169,7 +169,7 @@ def worker(rank, args, ports):
     import torch, torch.distributed as dist
     from array import array
     from sglang.benchmark import one_batch as mb
-    from sglang.srt.environ import envs, lossless_low_precision
+    from sglang.srt.environ import cp_optimization, envs
 
     # Input is pretokenized. one_batch always constructs an otherwise unused tokenizer.
     mb.get_tokenizer = lambda *a, **k: None
@@ -185,9 +185,9 @@ def worker(rank, args, ports):
 
     def one(stages, use_pair, *, verify=False):
         mode = ("verify" if verify else "1") if use_pair else "0"
-        envs.SGLANG_ENABLE_LOSSLESS_LOW_PRECISION.set(mode)
+        envs.SGLANG_ENABLE_CP_OPTIMIZATION.set(mode)
         # SWA caches its mode at model construction. This test reuses the model.
-        swa_mode = lossless_low_precision().swa
+        swa_mode = cp_optimization().swa
         for attn in swa_layers:
             attn.cp_swa_mode = swa_mode
         result = {}

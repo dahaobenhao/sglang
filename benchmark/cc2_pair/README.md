@@ -2,11 +2,15 @@
 
 基线为 `xutizhou/sglang` 的 `deepseek-base-optimization`，提交 `f15a9c49e51a73b5494b7fbd6304bde824db1d08`。实现参考 `8457f1b` 交接补丁，保留本分支已有的本地投影、SWA 和末 token 收集。
 
-## 无损低精度（Lossless Low Precision）
+## CP Optimization
 
-在 Prefill 进程启动前设置 `SGLANG_ENABLE_LOSSLESS_LOW_PRECISION`。设为 `1` 同时开启 CC1、配对 CC2 和 SWA，设为 `0` 同时关闭。Smoke 可设为 `verify`，开启三项并额外校验 CC1 和 SWA 缓存字节。配对 CC2 与 C2 shadow 互斥。
+在 Prefill 启动前设置 `SGLANG_ENABLE_CP_OPTIMIZATION`。这个开关同时控制 Compressor 本地投影、末 token 收集、CC1、配对 CC2 和 SWA。CP8 分片和 Decode 配置保持不变。
 
-总开关优先。未设置时，沿用 `SGLANG_V41_CP_PACKED_C1`、`SGLANG_DSV41_PAIR_CP`、`SGLANG_V41_CP8_SWA` 三个独立开关，默认全部关闭。单项对比脚本请保持总开关未设置。
+- `0` 关闭整套优化，先收集输入再投影，末层收集完整输出。
+- `1` 开启整套优化，保留每条路径的适用条件和回退逻辑。
+- `verify` 开启整套优化，同时校验 CC1、SWA 的缓存字节。
+
+显式设置总开关会覆盖旧的通信开关。不设置时保留旧版行为，便于单项调试。开启整套优化时不可同时开启 C2 shadow。
 
 ## CC2 适用条件
 
@@ -43,8 +47,6 @@ bash benchmark/cc2_pair/run.sh all
 
 每次运行写到独立的 `cc2-results.*` 目录。仅当整模型逐字节检查通过且两组输出一致，才生成有效的 `comparison.jsonl`。
 
-## CC1、CC2 与 SWA 联合验证
+## 整模型验证
 
-本版的 `verify` 在同一份 f15a9c49 衍生源码、相同的确定性设置下，先做关闭三项的基线复跑，再设置 `SGLANG_ENABLE_LOSSLESS_LOW_PRECISION=1` 开启三项。额外抓取第 20 层实际写入的 CC1 KV、Index K 和缩放因子。32K 还要在 verify 模式比较 CC1 和 SWA 的原始缓存字节，并确认三个传输路径实际命中。小输入和不满足布局条件的请求沿用原路径。
-
-此处的整模型逐字节验证隔离三项通信变化。AgentX 由独立的 MaaS 双机控制脚本调度，使用 c6659c3e 作为性能基线。该跨版本对比还包含其他 CP 及调度变更，不能单独归因于通信优化。此目录的 `all` 仅用于原始单机 CC2 实验。
+`verify` 在同一份源码上先执行两次 `0`，再与 `1` 的结果逐字节比较。32K 用例还会执行 `verify` 模式。旧版只开关通信的验证结果不能证明整套 CP Optimization 一致。AgentX 单独评估 P/D 性能。

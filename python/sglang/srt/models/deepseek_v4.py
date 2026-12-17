@@ -54,7 +54,7 @@ from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
-from sglang.srt.environ import envs, lossless_low_precision
+from sglang.srt.environ import cp_optimization, envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
@@ -1427,7 +1427,7 @@ class MQALayer(MqaAttentionBase):
             compress_ratio=compress_ratio_override,
         )
 
-        self.cp_swa_mode = lossless_low_precision().swa
+        self.cp_swa_mode = cp_optimization().swa
         if self.cp_swa_mode not in ("off", "verify", "on"):
             raise ValueError("SGLANG_V41_CP8_SWA must be off, verify or on")
 
@@ -5357,7 +5357,11 @@ class DeepseekV4ForCausalLM(
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
-        compact = self._gather_cp_last_output(hidden_states, forward_batch, tail)
+        compact = (
+            self._gather_cp_last_output(hidden_states, forward_batch, tail)
+            if cp_optimization().last_token_gather
+            else None
+        )
 
         full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:

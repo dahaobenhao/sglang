@@ -57,7 +57,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     ComputeDsparkWindowGather,
     swa_ring_rows,
 )
-from sglang.srt.environ import envs, lossless_low_precision
+from sglang.srt.environ import cp_optimization, envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -3757,7 +3757,10 @@ class DeepseekV4AttnBackend(
         if run_compressor and layer.compressor is not None:
             compressor = layer.compressor
             stream = torch.cuda.current_stream()
-            if layer.compress_ratio == 1 or compressor.use_fused_gate:
+            optim = cp_optimization()
+            if optim.local_projection and (
+                layer.compress_ratio == 1 or compressor.use_fused_gate
+            ):
                 # Keep the same rank-local GEMM shape and precision in both layouts.
                 local = (
                     compressor.wkv(x)  # [local_rows, D] bf16
@@ -3768,7 +3771,7 @@ class DeepseekV4AttnBackend(
                 stored_c1 = False
                 if (
                     layer.compress_ratio == 1
-                    and (mode := lossless_low_precision().cc1) in ("verify", "on")
+                    and (mode := optim.cc1) in ("verify", "on")
                     and tail is None
                     and forward_batch.forward_mode == ForwardMode.EXTEND
                     and isinstance(cp_meta, InterleaveContextParallelMetadata)
@@ -3868,7 +3871,7 @@ class DeepseekV4AttnBackend(
                         shadow=shadow,
                     )
             else:
-                # Backends that load separate ratio-2 weights keep their old path.
+                # Baseline and separate ratio-2 weights gather before projection.
                 x_global = cp_materialize_global_token_order(
                     x.contiguous(), forward_batch, stream
                 )[:total]
