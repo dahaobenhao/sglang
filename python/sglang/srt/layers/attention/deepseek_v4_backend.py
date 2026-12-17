@@ -57,7 +57,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     ComputeDsparkWindowGather,
     swa_ring_rows,
 )
-from sglang.srt.environ import envs
+from sglang.srt.environ import envs, lossless_low_precision
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -3768,7 +3768,7 @@ class DeepseekV4AttnBackend(
                 stored_c1 = False
                 if (
                     layer.compress_ratio == 1
-                    and (mode := os.getenv("SGLANG_V41_CP_PACKED_C1", "off")) in ("verify", "on")
+                    and (mode := lossless_low_precision().cc1) in ("verify", "on")
                     and tail is None
                     and forward_batch.forward_mode == ForwardMode.EXTEND
                     and isinstance(cp_meta, InterleaveContextParallelMetadata)

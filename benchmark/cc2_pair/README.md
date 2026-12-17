@@ -2,7 +2,15 @@
 
 基线为 `xutizhou/sglang` 的 `deepseek-base-optimization`，提交 `f15a9c49e51a73b5494b7fbd6304bde824db1d08`。实现参考 `8457f1b` 交接补丁，保留本分支已有的本地投影、SWA 和末 token 收集。
 
-默认关闭。设置 `SGLANG_DSV41_PAIR_CP=1` 后，仅在 CUDA eager、CP8 interleave、普通 V4.1 extend 上启用。小于 4096 行、超过原分片容量、通信量没有下降、开启 C2 shadow 等情况沿用原路径。Decode 和 CUDA Graph 不改。
+## 无损低精度（Lossless Low Precision）
+
+在 Prefill 进程启动前设置 `SGLANG_ENABLE_LOSSLESS_LOW_PRECISION`。设为 `1` 同时开启 CC1、配对 CC2 和 SWA，设为 `0` 同时关闭。Smoke 可设为 `verify`，开启三项并额外校验 CC1 和 SWA 缓存字节。配对 CC2 与 C2 shadow 互斥。
+
+总开关优先。未设置时，沿用 `SGLANG_V41_CP_PACKED_C1`、`SGLANG_DSV41_PAIR_CP`、`SGLANG_V41_CP8_SWA` 三个独立开关，默认全部关闭。单项对比脚本请保持总开关未设置。
+
+## CC2 适用条件
+
+设置 `SGLANG_DSV41_PAIR_CP=1` 后，仅在 CUDA eager、CP8 interleave、普通 V4.1 extend 上启用。小于 4096 行、超过原分片容量、通信量没有下降、开启 C2 shadow 等情况沿用原路径。Decode 和 CUDA Graph 不改。
 
 原路径在本地投影后 AllGather 每个 token 的 FP32 KV 和 gate。新路径保留原始 interleave 分片和 MoE 归约顺序。按请求内绝对位置配对，每对只将一行投影以 FP32 送给另一行所在卡。接收方在两卡之间轮换，在本地用原算子完成 FP32 softmax 加权和原有的 BF16 转换及 RMSNorm，再 AllGather 每对的 BF16 latent。各请求尾部的 ring 状态按原始 FP32 位模式随包传输。奇数位置开头的分块先从 ring 读取上一块的偶数行，全部读取结束后才覆盖状态。后续 Index K 和压缩 KV 的写入复用基线逻辑。
 
@@ -37,6 +45,6 @@ bash benchmark/cc2_pair/run.sh all
 
 ## CC1、CC2 与 SWA 联合验证
 
-本版的 `verify` 在同一份 f15a9c49 衍生源码、相同的确定性设置下，先做关闭三项的基线复跑，再同时打开 `SGLANG_V41_CP_PACKED_C1=on`、`SGLANG_DSV41_PAIR_CP=1`、`SGLANG_V41_CP8_SWA=on`。额外抓取第 20 层实际写入的 CC1 KV、Index K 和缩放因子。32K 还要在 verify 模式比较 CC1 和 SWA 的原始缓存字节，并确认三个传输路径实际命中。小输入和不满足布局条件的请求沿用原路径。
+本版的 `verify` 在同一份 f15a9c49 衍生源码、相同的确定性设置下，先做关闭三项的基线复跑，再设置 `SGLANG_ENABLE_LOSSLESS_LOW_PRECISION=1` 开启三项。额外抓取第 20 层实际写入的 CC1 KV、Index K 和缩放因子。32K 还要在 verify 模式比较 CC1 和 SWA 的原始缓存字节，并确认三个传输路径实际命中。小输入和不满足布局条件的请求沿用原路径。
 
 此处的整模型逐字节验证隔离三项通信变化。AgentX 由独立的 MaaS 双机控制脚本调度，使用 c6659c3e 作为性能基线。该跨版本对比还包含其他 CP 及调度变更，不能单独归因于通信优化。此目录的 `all` 仅用于原始单机 CC2 实验。

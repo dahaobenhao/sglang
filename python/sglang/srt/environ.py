@@ -5,7 +5,7 @@ import os
 import warnings
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
 
 
 @functools.lru_cache(maxsize=1)
@@ -2183,6 +2183,10 @@ class Envs:
     # DeepSeek-V4 default when a request carries no reasoning_effort: a
     # deepseek-recipe tier name; unset -> deepseek-recipe's default.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")
+    # V4.1 CP8 Prefill. Unset preserves independent controls for ablations.
+    SGLANG_ENABLE_LOSSLESS_LOW_PRECISION = EnvStr(None)
+    SGLANG_V41_CP_PACKED_C1 = EnvStr("off")
+    SGLANG_V41_CP8_SWA = EnvStr("off")
     # Opt-in eager CP8 transport for completed V4.1 ratio-2 groups.
     SGLANG_DSV41_PAIR_CP = EnvBool(False)
     # DeepSeek-V4.1 default when a request carries no reasoning_effort: one of
@@ -2787,6 +2791,31 @@ class Envs:
 
 envs = Envs()
 EnvField._allow_set_name = False
+
+
+class LosslessLowPrecision(NamedTuple):
+    cc1: str
+    cc2: bool
+    swa: str
+
+
+def lossless_low_precision() -> LosslessLowPrecision:
+    """Resolve V4.1 transport settings without changing per-request eligibility."""
+    mode = envs.SGLANG_ENABLE_LOSSLESS_LOW_PRECISION.get()
+    if mode is None:
+        return LosslessLowPrecision(
+            envs.SGLANG_V41_CP_PACKED_C1.get(),
+            envs.SGLANG_DSV41_PAIR_CP.get(),
+            envs.SGLANG_V41_CP8_SWA.get(),
+        )
+    if mode == "0":
+        return LosslessLowPrecision("off", False, "off")
+    if mode in ("1", "verify"):
+        if os.getenv("SGLANG_C2_SHADOW") == "1":
+            raise ValueError("Paired CC2 and SGLANG_C2_SHADOW are mutually exclusive")
+        packing = "verify" if mode == "verify" else "on"
+        return LosslessLowPrecision(packing, True, packing)
+    raise ValueError("SGLANG_ENABLE_LOSSLESS_LOW_PRECISION must be 0, 1 or verify")
 
 
 def exportable_env_vars() -> dict[str, str]:

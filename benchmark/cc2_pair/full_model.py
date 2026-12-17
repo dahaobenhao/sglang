@@ -1,6 +1,5 @@
 """Numerical gate using the native one_batch runner and eager CP8."""
 
-import os
 import sys
 from sglang.srt.server_args import prepare_server_args
 
@@ -170,7 +169,7 @@ def worker(rank, args, ports):
     import torch, torch.distributed as dist
     from array import array
     from sglang.benchmark import one_batch as mb
-    from sglang.srt.environ import envs
+    from sglang.srt.environ import envs, lossless_low_precision
 
     # Input is pretokenized. one_batch always constructs an otherwise unused tokenizer.
     mb.get_tokenizer = lambda *a, **k: None
@@ -183,16 +182,16 @@ def worker(rank, args, ports):
         m for m in runner.torch_runner.model.modules() if hasattr(m, "cp_swa_mode")
     ]
     assert swa_layers
-    os.environ["SGLANG_V41_CP_PACKED_C1"] = "off"
 
     def one(stages, use_pair, *, verify=False):
-        mode = ("verify" if verify else "on") if use_pair else "off"
+        mode = ("verify" if verify else "1") if use_pair else "0"
+        envs.SGLANG_ENABLE_LOSSLESS_LOW_PRECISION.set(mode)
+        # SWA caches its mode at model construction. This test reuses the model.
+        swa_mode = lossless_low_precision().swa
         for attn in swa_layers:
-            attn.cp_swa_mode = mode
-        os.environ["SGLANG_V41_CP_PACKED_C1"] = mode
+            attn.cp_swa_mode = swa_mode
         result = {}
         reqs = {}
-        envs.SGLANG_DSV41_PAIR_CP.set(use_pair)
         runner.clear()
         for lid in SOURCES:
             runner.torch_runner.token_to_kv_pool.get_attention_compress_states(

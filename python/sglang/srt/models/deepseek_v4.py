@@ -3,7 +3,6 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
-import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -55,7 +54,7 @@ from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
-from sglang.srt.environ import envs
+from sglang.srt.environ import envs, lossless_low_precision
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
@@ -1428,7 +1427,7 @@ class MQALayer(MqaAttentionBase):
             compress_ratio=compress_ratio_override,
         )
 
-        self.cp_swa_mode = os.getenv("SGLANG_V41_CP8_SWA", "off")
+        self.cp_swa_mode = lossless_low_precision().swa
         if self.cp_swa_mode not in ("off", "verify", "on"):
             raise ValueError("SGLANG_V41_CP8_SWA must be off, verify or on")
 

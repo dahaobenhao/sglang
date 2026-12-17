@@ -27,7 +27,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.environ import envs
+from sglang.srt.environ import envs, lossless_low_precision
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_model_inputs,
@@ -262,7 +262,7 @@ class EagerRunner(BaseRunner):
             # Pair layouts are eager only. Captured graphs keep their original
             # fixed interleave geometry; replay/verify rows may have dummy slots.
             pair_cp = (
-                envs.SGLANG_DSV41_PAIR_CP.get()
+                lossless_low_precision().cc2
                 and forward_batch.forward_mode == ForwardMode.EXTEND
                 and torch.version.cuda is not None
                 and forward_batch.input_ids.is_cuda
